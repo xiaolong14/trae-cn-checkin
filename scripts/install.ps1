@@ -4,13 +4,16 @@
   安装 Trae CN 每日自动签到计划任务。
 .DESCRIPTION
   校验 Node.js 与登录态，注册“每日随机时间签到”的 Windows 计划任务。
-  任务以 WindowStart 为基准，在 WindowStart 到次日 WindowEnd 的窗口内随机延迟一次执行，
-  默认 08:00-02:00 共 18 小时，避免每天固定时间签到。
+  计划任务不直接使用 RandomDelay（该参数在部分 Windows 上会反复重掷导致任务不执行），
+  而是每天在 WindowStart 到次日 WindowEnd 的窗口内，每 CheckIntervalMinutes 分钟唤醒一次；
+  脚本首次运行时在窗口内随机选定当天签到时刻并写入 SQLite，到点后再执行签到。
   签到失败（退出码 1）时按 Retries 重试，默认重试 2 次、间隔 10 分钟。
 .PARAMETER WindowStart
   随机窗口开始时间，24 小时制 HH:mm，默认 08:00。
 .PARAMETER WindowEnd
   随机窗口结束时间，24 小时制 HH:mm，默认 02:00（次日）。
+.PARAMETER CheckIntervalMinutes
+  自动检查间隔分钟数，默认 15，范围 5-60；越短签到越接近计划时刻。
 .PARAMETER Retries
   失败后的重试次数，默认 2，范围 0-10。
 .PARAMETER RetryDelayMinutes
@@ -25,6 +28,8 @@
 param(
   [string]$WindowStart = '08:00',
   [string]$WindowEnd = '02:00',
+  [ValidateRange(5, 60)]
+  [int]$CheckIntervalMinutes = 15,
   [ValidateRange(0, 10)]
   [int]$Retries = 2,
   [ValidateRange(1, 60)]
@@ -46,18 +51,6 @@ function ConvertTo-DailyTime([string]$value) {
   return New-Object TimeSpan ([int]$Matches[1]), ([int]$Matches[2]), 0
 }
 
-# 把时长格式化为计划任务 RandomDelay 需要的 ISO 8601 形式，如 PT18H、PT18H30M、P1D
-function Format-IsoDuration([TimeSpan]$duration) {
-  if ($duration.TotalMinutes -ge 1440) { return 'P1D' }
-  $text = 'PT'
-  $hours = [int][math]::Floor($duration.TotalHours)
-  $minutes = $duration.Minutes
-  if ($hours -gt 0) { $text += "${hours}H" }
-  if ($minutes -gt 0) { $text += "${minutes}M" }
-  if ($text -eq 'PT') { $text = 'PT0M' }
-  return $text
-}
-
 # 计算随机窗口时长，结束时间不晚于开始时间时视为跨天
 $startTime = ConvertTo-DailyTime $WindowStart
 $endTime = ConvertTo-DailyTime $WindowEnd
@@ -67,10 +60,9 @@ if ($window.TotalMinutes -le 0) {
   $window = $window.Add((New-TimeSpan -Days 1))
   $crossesMidnight = $true
 }
-if ($window.TotalMinutes -lt 30) {
-  throw "随机窗口过短（$([int]$window.TotalMinutes) 分钟），至少需要 30 分钟"
+if ($window.TotalMinutes -lt ($CheckIntervalMinutes * 2)) {
+  throw "随机窗口过短（$([int]$window.TotalMinutes) 分钟），至少需要检查间隔的两倍"
 }
-$randomDelay = Format-IsoDuration $window
 $windowText = if ($crossesMidnight) { "$WindowStart - 次日 $WindowEnd" } else { "$WindowStart - $WindowEnd" }
 
 # 解析 Node.js 可执行文件
@@ -107,12 +99,17 @@ if (-not $SkipSelftest) {
 
 # 构造计划任务：每日随机窗口 + 可选登录补签
 $retryDelaySeconds = $RetryDelayMinutes * 60
-$argument = "`"$checkinPath`" --trigger=auto --retries=$Retries --retry-delay-seconds=$retryDelaySeconds"
+$maxWaitSeconds = $CheckIntervalMinutes * 60
+$argument = "`"$checkinPath`" --trigger=auto --retries=$Retries --retry-delay-seconds=$retryDelaySeconds --window-start=$WindowStart --window-end=$WindowEnd --max-wait-seconds=$maxWaitSeconds"
 $action = New-ScheduledTaskAction -Execute $nodePath -Argument $argument -WorkingDirectory $scriptDir
 
 $dailyTrigger = New-ScheduledTaskTrigger -Daily -At $WindowStart
-# 在窗口内随机延迟，避免每天同一时刻签到
-$dailyTrigger.RandomDelay = $randomDelay
+# 不使用 RandomDelay：部分 Windows 会因反复重掷而不执行；改为窗口内定时唤醒，由脚本随机选时刻
+$repetitionTrigger = New-ScheduledTaskTrigger `
+  -Once -At $WindowStart `
+  -RepetitionInterval (New-TimeSpan -Minutes $CheckIntervalMinutes) `
+  -RepetitionDuration $window
+$dailyTrigger.Repetition = $repetitionTrigger.Repetition
 $triggers = @($dailyTrigger)
 
 if ($EnableLogonCatchup) {
@@ -122,8 +119,8 @@ if ($EnableLogonCatchup) {
   $triggers += $logonTrigger
 }
 
-# 任务时限覆盖全部重试与间隔，并预留单次请求耗时
-$limitMinutes = [math]::Max(15, ($Retries * $RetryDelayMinutes) + 15)
+# 任务时限覆盖“就地等待计划时间 + 全部重试与间隔”，并预留单次请求耗时
+$limitMinutes = [math]::Max(15, $CheckIntervalMinutes + ($Retries * $RetryDelayMinutes) + 10)
 $settings = New-ScheduledTaskSettingsSet `
   -StartWhenAvailable `
   -MultipleInstances IgnoreNew `
@@ -138,13 +135,14 @@ Register-ScheduledTask `
   -Trigger $triggers `
   -Settings $settings `
   -Principal $principal `
-  -Description "Trae CN 每日自动签到：每天在 $windowText 内随机时间执行，失败重试 $Retries 次、间隔 $RetryDelayMinutes 分钟" `
+  -Description "Trae CN 每日自动签到：每天在 $windowText 内随机时刻执行（脚本选时，每 $CheckIntervalMinutes 分钟检查一次），失败重试 $Retries 次、间隔 $RetryDelayMinutes 分钟" `
   -Force | Out-Null
 
 $dbPath = Join-Path $env:LOCALAPPDATA 'trae-cn-checkin\checkin.db'
 Write-Host ''
 Write-Host "安装完成。计划任务：$TaskName"
-Write-Host "随机窗口：$windowText（每天窗口内随机一个时间执行，延迟上限 $randomDelay）"
+Write-Host "随机窗口：$windowText（由脚本在窗口内随机选一个时刻，每 $CheckIntervalMinutes 分钟检查一次）"
+Write-Host "查看今日计划：node `"scripts\checkin.js`" --plan"
 Write-Host "失败重试：最多 $Retries 次，每次间隔 $RetryDelayMinutes 分钟；登录失效、未开通不重试"
 if ($EnableLogonCatchup) { Write-Host '已启用登录时补签：开机并登录后检查一次（会降低随机性）' }
 Write-Host "任务时限：$limitMinutes 分钟"

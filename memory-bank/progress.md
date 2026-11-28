@@ -19,7 +19,9 @@
 ## 已验证
 
 - 临时库 + 无效接口：3 次尝试、3 条 `attempt/max_attempts` 记录；间隔 1 秒时总耗时 11.3 秒。
-- 正式任务：`StartBoundary` 08:00、`RandomDelay` `PT18H`、动作含 `--retries=2 --retry-delay-seconds=600`、时限 `PT35M`；手动启动 `LastTaskResult=0`。
+- 正式任务：`StartBoundary` 08:00、`Repetition.Interval=PT15M`、`Duration=PT18H`，无 `RandomDelay`；动作含 `--window-start=08:00 --window-end=02:00 --max-wait-seconds=900 --retries=2 --retry-delay-seconds=600`，时限 `PT45M`。
+- 2026-11-28 修复：旧 `RandomDelay` 任务连续两天未执行（`NumberOfMissedRuns=2`、`LastRunTime` 停在 11-26、`NextRunTime` 每次查询都变）；改为脚本随机选时 + 15 分钟检查，`--plan` 正确生成当天计划 20:14。
+- 2026-11-28 临时库验证：未到计划时间→等待（不发请求）；到点→执行；失败→计次；尝试用尽→跳过；临期→就地等待到点。
 - 旧库迁移：`checkin_runs` 自动新增 `attempt`、`max_attempts`，历史数据保留。
 - 公开前检查：`git grep 15583` 无结果，目录内无数据库与日志。
 - 推送：`git push` 输出 `[new branch] main -> main` 与 `eaa42a5..1cadf69 main -> main`。

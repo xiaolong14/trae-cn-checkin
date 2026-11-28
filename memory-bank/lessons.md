@@ -1,5 +1,13 @@
 # 经验与纠正
 
+## 不要用计划任务 RandomDelay 做每日随机
+
+- 依据：2026-11-26 注册的 `RandomDelay=PT18H` 任务，到 11-28 仍从未执行；`Get-ScheduledTaskInfo` 显示 `NumberOfMissedRuns=2`、`LastRunTime` 停在 11-26，且每次查询 `NextRunTime` 都不同（09:52 → 20:16 → 16:32）。机器未关机、用户已登录，排除休眠与登录因素。
+- 做法：触发器改为每天 08:00 起每 15 分钟重复、持续 18 小时；脚本首次检查时在窗口内随机选一个分钟级时刻写入 `daily_plans`，到点执行，临近时就地等待；同一计划日累计 3 次尝试后停止。
+- 验证：触发器无 `RandomDelay`、`NextRunTime` 稳定为下一个 15 分钟点；`--plan` 生成 2026-11-28 20:14；临时库覆盖等待、到点、计次、跳过、临期等待。
+- 注意：`StartWhenAvailable` 对 `RandomDelay` 的补跑同样不可靠，别用它兜底。
+- 语义：00:00–02:00 归当天本身，否则跨零点执行会把积分记到次日，导致前一天漏签。
+
 ## 领取接口要求真实设备号 x-device-id
 
 - 依据：2026-11-27 实测，`claim` 无设备头返回 9004；带 `telemetry.devDeviceId`（UUID）返回 9074；带 `storage.json` 键名 `iCubeAuthInfo://icube-dc:<数字>` 中的真实设备号后返回 `code:0`。

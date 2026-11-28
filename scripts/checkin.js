@@ -17,6 +17,10 @@
  *   --trigger=manual               记录本次触发来源（manual / auto）
  *   --retries=2                    失败后的重试次数，默认 2
  *   --retry-delay-seconds=600      每次重试间隔秒数，默认 600
+ *   --plan                         查看今天的随机签到计划（到点由自动任务执行）
+ *   --window-start=08:00           自动签到随机窗口开始时间
+ *   --window-end=02:00             自动签到随机窗口结束时间（次日）
+ *   --max-wait-seconds=900         距离计划时间在此范围内时就地等待，默认 0 不等待
  */
 
 const fs = require('fs');
@@ -50,6 +54,10 @@ const DEFAULT_RETRIES = 2;
 const DEFAULT_RETRY_DELAY_SECONDS = 600;
 const MAX_RETRIES = 10;
 const MAX_RETRY_DELAY_SECONDS = 3600;
+const DEFAULT_WINDOW_START = '08:00';
+const DEFAULT_WINDOW_END = '02:00';
+const MAX_WAIT_SECONDS = 3600;
+const PLAN_MARGIN_MS = 5 * 60 * 1000;
 const EXIT_OK = 0;
 const EXIT_FAIL = 1;
 const EXIT_AUTH = 2;
@@ -65,7 +73,13 @@ function clampInteger(value, fallback, min, max) {
   return Math.min(max, Math.max(min, Math.trunc(number)));
 }
 
-/** 解析命令行参数；重试配置支持环境变量作为默认值 */
+/** 校验 HH:mm 时间文本，非法时回退默认值 */
+function normalizeClock(value, fallback) {
+  const text = String(value || '').trim();
+  return /^([01]\d|2[0-3]):([0-5]\d)$/.test(text) ? text : fallback;
+}
+
+/** 解析命令行参数；重试与窗口配置支持环境变量作为默认值 */
 function parseArgs(argv) {
   const args = {
     json: false,
@@ -79,11 +93,15 @@ function parseArgs(argv) {
       0,
       MAX_RETRY_DELAY_SECONDS
     ),
+    windowStart: normalizeClock(process.env.TRAE_CHECKIN_WINDOW_START, DEFAULT_WINDOW_START),
+    windowEnd: normalizeClock(process.env.TRAE_CHECKIN_WINDOW_END, DEFAULT_WINDOW_END),
+    maxWaitSeconds: clampInteger(process.env.TRAE_CHECKIN_MAX_WAIT_SECONDS, 0, 0, MAX_WAIT_SECONDS),
   };
   for (const item of argv) {
     if (item === '--json') args.json = true;
     else if (item === '--history') args.mode = 'history';
     else if (item === '--selftest') args.mode = 'selftest';
+    else if (item === '--plan') args.mode = 'plan';
     else if (item === '--help' || item === '-h') args.mode = 'help';
     else if (item.startsWith('--trigger=')) args.trigger = item.slice(10) || 'manual';
     else if (item.startsWith('--limit=')) args.limit = clampInteger(item.slice(8), 20, 1, 1000);
@@ -91,6 +109,12 @@ function parseArgs(argv) {
       args.retries = clampInteger(item.slice(10), DEFAULT_RETRIES, 0, MAX_RETRIES);
     } else if (item.startsWith('--retry-delay-seconds=')) {
       args.retryDelaySeconds = clampInteger(item.slice(22), DEFAULT_RETRY_DELAY_SECONDS, 0, MAX_RETRY_DELAY_SECONDS);
+    } else if (item.startsWith('--window-start=')) {
+      args.windowStart = normalizeClock(item.slice(15), args.windowStart);
+    } else if (item.startsWith('--window-end=')) {
+      args.windowEnd = normalizeClock(item.slice(13), args.windowEnd);
+    } else if (item.startsWith('--max-wait-seconds=')) {
+      args.maxWaitSeconds = clampInteger(item.slice(19), 0, 0, MAX_WAIT_SECONDS);
     }
   }
   return args;
@@ -240,6 +264,104 @@ function localTimeText(isoText) {
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
+/** 返回本地日期时间 MM-DD HH:mm，用于计划和提示文案 */
+function localDateTimeText(isoText) {
+  const date = new Date(isoText);
+  if (Number.isNaN(date.getTime())) return '--';
+  return `${localDate(date).slice(5)} ${localTimeText(isoText).slice(0, 5)}`;
+}
+
+/** 把 HH:mm 解析为小时与分钟 */
+function parseClock(text) {
+  const [hour, minute] = text.split(':').map(Number);
+  return { hour, minute };
+}
+
+/** 在指定日期上构造本地时间点 */
+function atLocalTime(dateText, hour, minute) {
+  const [year, month, day] = dateText.split('-').map(Number);
+  return new Date(year, month - 1, day, hour, minute, 0, 0);
+}
+
+/** 日期字符串加减天数，保持本地时区 */
+function shiftDate(dateText, days) {
+  const [year, month, day] = dateText.split('-').map(Number);
+  return localDate(new Date(year, month - 1, day + days, 12, 0, 0));
+}
+
+/**
+ * 构造某天的签到时间段。
+ * 默认 08:00-次日 02:00 会拆成当天 00:00-02:00 与 08:00-24:00 两段，
+ * 保证计划时间落在哪一段，签到积分都记在当天。
+ */
+function buildDailySegments(dateText, startClock, endClock) {
+  const base = atLocalTime(dateText, 0, 0).getTime();
+  const startMinute = startClock.hour * 60 + startClock.minute;
+  const endMinute = endClock.hour * 60 + endClock.minute;
+  const ranges =
+    endMinute > startMinute
+      ? [[startMinute, endMinute]]
+      : [[0, endMinute], [startMinute, 1440]];
+  return ranges.map(([from, to]) => ({ start: base + from * 60000, end: base + to * 60000 }));
+}
+
+/** 判断当前时刻是否在某天的签到时间段内 */
+function isInDailyWindow(now, dateText, startClock, endClock) {
+  const time = now.getTime();
+  return buildDailySegments(dateText, startClock, endClock).some(
+    (segment) => time >= segment.start && time < segment.end
+  );
+}
+
+/** 在某天的剩余时间段内随机选一个签到时刻，精确到分钟 */
+function pickRandomTarget(dateText, startClock, endClock, now) {
+  const earliest = now.getTime() + PLAN_MARGIN_MS;
+  const candidates = [];
+  for (const segment of buildDailySegments(dateText, startClock, endClock)) {
+    const from = Math.max(segment.start + PLAN_MARGIN_MS, earliest);
+    const to = segment.end - PLAN_MARGIN_MS;
+    const lower = Math.ceil(from / 60000);
+    const upper = Math.floor(to / 60000);
+    for (let minute = lower; minute <= upper; minute += 1) {
+      candidates.push(minute * 60000);
+    }
+  }
+  if (candidates.length === 0) {
+    return new Date(now.getTime() + 60000);
+  }
+  return new Date(candidates[crypto.randomInt(0, candidates.length)]);
+}
+
+/**
+ * 读取某天的签到计划，没有则为当天随机生成一个并入库。
+ * 计划只决定“什么时候执行”，不改变签到业务逻辑；
+ * 旧版本可能把跨零点计划记在前一天，目标不在当天时间段内时自动重排。
+ */
+function ensurePlanForDate(ledger, planDate, startClock, endClock, now) {
+  const existing = ledger.getPlan(planDate);
+  if (existing) {
+    const targetTime = new Date(existing.target_at).getTime();
+    const valid = buildDailySegments(planDate, startClock, endClock).some(
+      (segment) => targetTime >= segment.start && targetTime < segment.end
+    );
+    if (valid) return existing;
+  }
+  const target = pickRandomTarget(planDate, startClock, endClock, now);
+  if (existing) {
+    ledger.updatePlanTarget(planDate, target.toISOString());
+  } else {
+    const segments = buildDailySegments(planDate, startClock, endClock);
+    ledger.insertPlan({
+      planDate,
+      windowStart: new Date(segments[0].start).toISOString(),
+      windowEnd: new Date(segments[segments.length - 1].end).toISOString(),
+      targetAt: target.toISOString(),
+      createdAt: now.toISOString(),
+    });
+  }
+  return ledger.getPlan(planDate);
+}
+
 /** 延时等待 */
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -320,6 +442,15 @@ function createLedger(dbPath) {
       balance INTEGER,
       user_id TEXT
     );
+    CREATE TABLE IF NOT EXISTS daily_plans (
+      plan_date TEXT PRIMARY KEY,
+      window_start TEXT NOT NULL,
+      window_end TEXT NOT NULL,
+      target_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      last_attempt_at TEXT
+    );
   `);
   ensureColumn(db, 'checkin_runs', 'attempt', 'INTEGER');
   ensureColumn(db, 'checkin_runs', 'max_attempts', 'INTEGER');
@@ -336,6 +467,13 @@ function createLedger(dbPath) {
   const monthStats = db.prepare('SELECT COUNT(*) AS days FROM daily_claims WHERE claim_date >= ?');
   const totalStats = db.prepare('SELECT COUNT(*) AS days FROM daily_claims');
   const latestBalance = db.prepare('SELECT credits FROM checkin_runs WHERE credits IS NOT NULL ORDER BY id DESC LIMIT 1');
+  const selectPlan = db.prepare('SELECT * FROM daily_plans WHERE plan_date = ?');
+  const insertPlan = db.prepare(`
+    INSERT OR IGNORE INTO daily_plans (plan_date, window_start, window_end, target_at, created_at)
+    VALUES (?, ?, ?, ?, ?)
+  `);
+  const updatePlanAttempts = db.prepare('UPDATE daily_plans SET attempts = ?, last_attempt_at = ? WHERE plan_date = ?');
+  const updatePlanTarget = db.prepare('UPDATE daily_plans SET target_at = ? WHERE plan_date = ?');
 
   return {
     dbPath,
@@ -373,6 +511,22 @@ function createLedger(dbPath) {
     /** 查询最近执行记录 */
     recent(limit) {
       return selectRecent.all(limit);
+    },
+    /** 查询某天的随机签到计划 */
+    getPlan(date) {
+      return selectPlan.get(date) || null;
+    },
+    /** 写入某天的随机签到计划 */
+    insertPlan(plan) {
+      insertPlan.run(plan.planDate, plan.windowStart, plan.windowEnd, plan.targetAt, plan.createdAt);
+    },
+    /** 重排某天计划的目标时刻 */
+    updatePlanTarget(date, targetAt) {
+      updatePlanTarget.run(targetAt, date);
+    },
+    /** 记录某天计划已尝试次数与最近尝试时间 */
+    recordPlanAttempt(date, attempts, at) {
+      updatePlanAttempts.run(attempts, at, date);
     },
     /** 查询本月、累计签到天数与最近一次积分余额 */
     stats() {
@@ -776,10 +930,122 @@ async function runCheckinAttempt({ attempt, maxAttempts, ledger, state }) {
   }
 }
 
+/**
+ * 自动触发时判断今天该不该签到。
+ * 计划时间由脚本在窗口内随机选定并入库，计划任务只负责定时唤醒检查。
+ * @returns {{action: 'run'|'wait'|'done'|'skip', plan?: object, sleepMs?: number, message: string}}
+ */
+function evaluateAutoPlan(ledger, now) {
+  const startClock = parseClock(ARGS.windowStart);
+  const endClock = parseClock(ARGS.windowEnd);
+  const today = localDate(now);
+
+  if (ledger.hasClaimed(today)) {
+    return { action: 'done', message: '今日已签到，跳过本次检查' };
+  }
+
+  let plan;
+  let catchUp = false;
+
+  if (isInDailyWindow(now, today, startClock, endClock)) {
+    plan = ensurePlanForDate(ledger, today, startClock, endClock, now);
+  } else {
+    // 窗口外只补签：今天或昨天已排好且已经到点的计划
+    const todayPlan = ledger.getPlan(today);
+    const yesterdayPlan = ledger.getPlan(shiftDate(today, -1));
+    const todayDue = todayPlan && new Date(todayPlan.target_at).getTime() <= now.getTime();
+    if (todayDue) {
+      plan = todayPlan;
+      catchUp = true;
+    } else if (yesterdayPlan) {
+      plan = yesterdayPlan;
+      catchUp = true;
+    } else {
+      return {
+        action: 'wait',
+        message: `当前不在签到窗口（${ARGS.windowStart}-${ARGS.windowEnd}），等待下一轮检查`,
+      };
+    }
+  }
+
+  const target = new Date(plan.target_at);
+  if (!catchUp && now.getTime() < target.getTime()) {
+    const waitMs = target.getTime() - now.getTime();
+    // 距离计划时间足够近时就地等待，保证按计划时刻执行
+    if (ARGS.maxWaitSeconds > 0 && waitMs <= ARGS.maxWaitSeconds * 1000) {
+      return { action: 'run', plan, sleepMs: waitMs, message: '等待今日计划时间' };
+    }
+    return {
+      action: 'wait',
+      plan,
+      message: `今日计划签到时间 ${localDateTimeText(plan.target_at)}，尚未到时间`,
+    };
+  }
+
+  const maxAttempts = ARGS.retries + 1;
+  if (plan.attempts >= maxAttempts) {
+    return { action: 'skip', plan, message: `今日已尝试 ${plan.attempts}/${maxAttempts} 次，不再自动重试` };
+  }
+  if (plan.attempts > 0 && plan.last_attempt_at) {
+    const elapsed = now.getTime() - new Date(plan.last_attempt_at).getTime();
+    if (elapsed < ARGS.retryDelaySeconds * 1000) {
+      return { action: 'wait', plan, message: `距上次尝试不足 ${ARGS.retryDelaySeconds} 秒，等待下一轮检查` };
+    }
+  }
+  return { action: 'run', plan, catchUp, message: catchUp ? '窗口外补签' : '按今日计划签到' };
+}
+
+/** 输出自动模式的等待/跳过/已完成结果 */
+function outputPlanDecision(decision) {
+  if (OUTPUT_JSON) {
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          status: decision.action,
+          planDate: decision.plan ? decision.plan.plan_date : undefined,
+          targetAt: decision.plan ? decision.plan.target_at : undefined,
+          message: decision.message,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+  const prefix = decision.action === 'done' ? '[成功]' : decision.action === 'skip' ? '[跳过]' : '[等待]';
+  console.log(`${prefix} ${decision.message}`);
+}
+
 /** 执行签到并在整体失败时按配置重试，最后统一输出一次结果 */
 async function executeWithRetries() {
   const { ledger, error: openError } = tryOpenLedger();
   const state = { dbWarning: openError ? `SQLite 不可用：${openError}` : '' };
+  const autoMode = ARGS.trigger === 'auto';
+  let autoPlan = null;
+
+  // 自动触发：先按当天随机计划判断是否需要签到；手动触发立即签到
+  if (autoMode && ledger) {
+    let decision;
+    try {
+      decision = evaluateAutoPlan(ledger, new Date());
+    } catch (error) {
+      state.dbWarning = `签到计划读取失败：${error.message}`;
+      decision = { action: 'run', message: '计划读取失败，按立即签到处理' };
+    }
+    if (decision.action !== 'run') {
+      outputPlanDecision(decision);
+      return EXIT_OK;
+    }
+    autoPlan = decision.plan || null;
+    if (decision.sleepMs > 0) {
+      if (!OUTPUT_JSON) {
+        console.log(`[等待] 距今日计划时间还有 ${Math.ceil(decision.sleepMs / 1000)} 秒，等待后签到`);
+      }
+      await sleep(decision.sleepMs);
+    }
+  }
+
   const maxAttempts = ARGS.retries + 1;
   const retry = { maxAttempts, delaySeconds: ARGS.retryDelaySeconds };
   const attempts = [];
@@ -795,6 +1061,19 @@ async function executeWithRetries() {
       console.log(`[重试] ${ARGS.retryDelaySeconds} 秒后进行第 ${attempt + 1}/${maxAttempts} 次尝试`);
     }
     await sleep(ARGS.retryDelaySeconds * 1000);
+  }
+
+  // 记录今日计划已消耗的尝试次数，避免定时检查反复领取
+  if (autoPlan && ledger) {
+    try {
+      ledger.recordPlanAttempt(
+        autoPlan.plan_date,
+        (autoPlan.attempts || 0) + attempts.length,
+        new Date().toISOString()
+      );
+    } catch (error) {
+      state.dbWarning = `SQLite 写入失败：${error.message}`;
+    }
   }
 
   outputCheckin({
@@ -822,8 +1101,9 @@ function runHistory() {
   }
   const rows = ledger.recent(ARGS.limit);
   const stats = ledger.stats();
+  const todayPlan = ledger.getPlan(localDate());
   if (OUTPUT_JSON) {
-    console.log(JSON.stringify({ ok: true, dbPath: ledger.dbPath, rows, stats }, null, 2));
+    console.log(JSON.stringify({ ok: true, dbPath: ledger.dbPath, rows, stats, todayPlan }, null, 2));
     return EXIT_OK;
   }
   const labels = {
@@ -855,6 +1135,76 @@ function runHistory() {
   if (typeof stats.latestBalance === 'number') {
     console.log(`最近积分余额：${stats.latestBalance}`);
   }
+  if (todayPlan) {
+    console.log(
+      `今日计划：${localDateTimeText(todayPlan.target_at)}（已尝试 ${todayPlan.attempts} 次）`
+    );
+  }
+  console.log(`数据库：${ledger.dbPath}`);
+  return EXIT_OK;
+}
+
+/** 查看今天的随机签到计划；窗口内没有计划时生成一个并入库 */
+function runPlan() {
+  const { ledger, error } = tryOpenLedger();
+  if (!ledger) {
+    if (OUTPUT_JSON) {
+      console.log(JSON.stringify({ ok: false, message: `SQLite 不可用：${error}` }, null, 2));
+    } else {
+      console.error(`[失败] SQLite 不可用：${error}`);
+    }
+    return EXIT_FAIL;
+  }
+
+  const now = new Date();
+  const startClock = parseClock(ARGS.windowStart);
+  const endClock = parseClock(ARGS.windowEnd);
+  const today = localDate(now);
+  const claimed = Boolean(ledger.hasClaimed(today));
+  let plan = null;
+  if (isInDailyWindow(now, today, startClock, endClock)) {
+    plan = ensurePlanForDate(ledger, today, startClock, endClock, now);
+  } else {
+    plan = ledger.getPlan(today) || ledger.getPlan(shiftDate(today, -1));
+  }
+
+  const morningStart = atLocalTime(today, startClock.hour, startClock.minute);
+  const nextStart =
+    now.getTime() < morningStart.getTime()
+      ? morningStart
+      : atLocalTime(shiftDate(today, 1), startClock.hour, startClock.minute);
+
+  if (OUTPUT_JSON) {
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          dbPath: ledger.dbPath,
+          claimedToday: claimed,
+          now: now.toISOString(),
+          windowStart: ARGS.windowStart,
+          windowEnd: ARGS.windowEnd,
+          plan: plan || undefined,
+          nextWindowStart: plan ? undefined : nextStart.toISOString(),
+        },
+        null,
+        2
+      )
+    );
+    return EXIT_OK;
+  }
+
+  if (claimed) {
+    console.log('今日已签到，无需再等待。');
+  } else if (plan) {
+    console.log(`今日计划签到时间：${localDateTimeText(plan.target_at)}`);
+    if (plan.attempts > 0) {
+      console.log(`已尝试 ${plan.attempts} 次，最近一次 ${localDateTimeText(plan.last_attempt_at)}`);
+    }
+  } else {
+    console.log(`当前不在签到窗口，下次窗口开始：${localDateTimeText(nextStart.toISOString())}`);
+  }
+  console.log(`窗口：${ARGS.windowStart} - 次日 ${ARGS.windowEnd}`);
   console.log(`数据库：${ledger.dbPath}`);
   return EXIT_OK;
 }
@@ -920,24 +1270,32 @@ function showHelp() {
   node checkin.js --history                查看历史记录与统计
   node checkin.js --limit=50               配合 --history 指定条数
   node checkin.js --selftest               安装前自检（不领取积分）
+  node checkin.js --plan                   查看今天的随机签到计划
   node checkin.js --trigger=auto           记录触发来源
   node checkin.js --retries=2              失败后重试次数（默认 2，范围 0-10）
   node checkin.js --retry-delay-seconds=600 重试间隔秒数（默认 600，范围 0-3600）
+  node checkin.js --window-start=08:00     自动签到随机窗口开始
+  node checkin.js --window-end=02:00       自动签到随机窗口结束（次日）
+  node checkin.js --max-wait-seconds=900   距计划时间在此范围内就地等待
 
 环境变量：
   TRAE_USER_DATA_DIR               指定 Trae 用户数据目录
   TRAE_CHECKIN_DB                  指定 SQLite 数据库路径
   TRAE_CHECKIN_ENDPOINT            覆盖接口根地址
   TRAE_CHECKIN_RETRIES             重试次数默认值（默认 2）
-  TRAE_CHECKIN_RETRY_DELAY_SECONDS 重试间隔默认值（默认 600）`);
+  TRAE_CHECKIN_RETRY_DELAY_SECONDS 重试间隔默认值（默认 600）
+  TRAE_CHECKIN_WINDOW_START        随机窗口开始（默认 08:00）
+  TRAE_CHECKIN_WINDOW_END          随机窗口结束（默认 02:00）
+  TRAE_CHECKIN_MAX_WAIT_SECONDS    就地等待上限（默认 0，不等待）`);
   return EXIT_OK;
 }
 
-/** 程序入口：按参数分发到自检、历史或签到流程 */
+/** 程序入口：按参数分发到自检、计划、历史或签到流程 */
 async function main() {
   if (ARGS.mode === 'help') return showHelp();
   if (ARGS.mode === 'history') return runHistory();
   if (ARGS.mode === 'selftest') return runSelftest();
+  if (ARGS.mode === 'plan') return runPlan();
   return executeWithRetries();
 }
 
